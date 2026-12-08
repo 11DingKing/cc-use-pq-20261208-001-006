@@ -7,6 +7,14 @@ import { panelProvisioning } from './control/directory.js';
 import { exportEvidence, verifyEvidence } from './control/evidence.js';
 import { acceptReceiptBatch } from './control/reconcile.js';
 import { acceptReceipt } from './control/receipts.js';
+import {
+  acceptRecoveryResponse,
+  closeRecovery,
+  listRecoveries,
+  recoveryReport,
+  recoveryRequest,
+  startRecovery
+} from './control/recovery.js';
 import { publishRelease } from './control/release.js';
 import { stationView } from './control/station-view.js';
 import { initPanel, openPanel } from './panel/database.js';
@@ -14,6 +22,7 @@ import { currentDisplay } from './panel/display.js';
 import { panelHistory, panelObservation } from './panel/history.js';
 import { receiveEnvelope } from './panel/inbox.js';
 import { receivePage } from './panel/page.js';
+import { answerRecovery } from './panel/recovery.js';
 import { exportReceipts } from './panel/receipt-export.js';
 import { createKeyDirectory } from './keys.js';
 import { installedConfig } from './storage.js';
@@ -41,7 +50,14 @@ const commands = {
   'panel-display': [openPanel, '', 'now topic', (a, db) => currentDisplay(db, a.now, a.topic)],
   'panel-export-receipts': [openPanel, '', 'since before after limit topic', (a, db) => exportReceipts(db, a)],
   'panel-history': [openPanel, 'topic', 'after limit', (a, db) => panelHistory(db, a.topic, a)],
-  'panel-observation': [openPanel, 'digest', '', (a, db) => panelObservation(db, a.digest)]
+  'panel-observation': [openPanel, 'digest', '', (a, db) => panelObservation(db, a.digest)],
+  'recovery-start': [openControl, 'input', 'now', (a, db) => startRecovery(db, a.input, a.now)],
+  'recovery-request': [openControl, 'session', 'now budget', (a, db) => recoveryRequest(db, a.session, a.now, a)],
+  'recovery-answer': [openPanel, 'input', '', (a, db) => answerRecovery(db, a.input)],
+  'recovery-import': [openControl, 'input', 'now', (a, db) => acceptRecoveryResponse(db, a.input, a.now)],
+  'recovery-report': [openControl, 'session', 'now', (a, db) => recoveryReport(db, a.session, a.now)],
+  'recovery-close': [openControl, 'session', 'now', (a, db) => closeRecovery(db, a.session, a.now)],
+  'recovery-list': [openControl, '', 'station', (a, db) => listRecoveries(db, a)]
 };
 
 function fields(list) {
@@ -76,7 +92,7 @@ function optionsFor(spec, flags) {
   for (const [key, valuesForKey] of Object.entries(values)) {
     requireThat(valuesForKey.length === 1, 'usage', `--${key} 只能指定一次`);
     const [value] = valuesForKey;
-    if (['after', 'limit', 'sequence'].includes(key)) {
+    if (['after', 'limit', 'sequence', 'budget', 'from', 'to'].includes(key)) {
       requireThat(/^\d+$/u.test(value), 'usage', `--${key} 需要十进制整数`);
       result[key] = Number(value);
     } else if (key === 'input') {

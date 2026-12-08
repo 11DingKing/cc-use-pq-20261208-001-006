@@ -118,8 +118,108 @@ function demo() {
   assert.deepEqual([offlineStatus.desiredSequence, offlineStatus.confirmedSequence], [3, 2]);
   const audit = run('control-audit', ...controlDb);
   assert.deepEqual(audit, { ok: true, releases: 3, deliveries: 6, issues: [] });
+  recoveryDrill({ run, file, controlDb, panelDb, directory, offline, live, topic, at,
+    stationKeys, issuerSecret: source.secret });
   process.stdout.write(JSON.stringify({ topic, clearCounts: status.counts, deliveryEvidence: proof.state,
     affectedDisplay: liveDisplay.topics[0].state, audit }) + '\n');
+}
+
+function recoveryDrill({ run, file, controlDb, panelDb, directory, offline, live, topic, at,
+  stationKeys, issuerSecret }) {
+  // 新增只投递给断联屏的主题：屏端观察并留存收据，但中心尚未归账。
+  const weatherTopic = 'ridge-weather';
+  run('notice-publish', ...controlDb, '--key', issuerSecret, ...at(31), '--input', file('weather-publish', {
+    requestId: 'weather-release',
+    issuer: 'road-desk',
+    audience: { kind: 'station', id: offline },
+    topic: weatherTopic,
+    issuedAt: time(31),
+    expiresAt: time(55),
+    action: 'show',
+    notice: { heading: '阵风提醒', message: '高海拔路段注意横风。', severity: 'information' }
+  }));
+  const weatherPage = run('station-pending', ...controlDb, '--station', offline, ...at(32));
+  const weatherItem = weatherPage.items.find(item => item.envelope.body.topic === weatherTopic);
+  run('panel-receive', ...panelDb[offline], ...at(32), '--key', stationKeys.get(offline),
+    '--input', file('weather-receive', weatherItem.envelope));
+
+  // 会话覆盖该站全部主题，预算上限两项；既有归账进度在创建时即被复用。
+  const session = 'ridge-recovery-drill';
+  const started = run('recovery-start', ...controlDb, ...at(33), '--input', file('recovery-start', {
+    session, station: offline, budget: 2
+  }));
+  assert.deepEqual(started.scope, { from: 1, to: 3 });
+  // detour 第 1、2 版已归账；待核的是 detour 清屏第 3 版和新主题第 1 版。
+  assert.equal(started.remaining, 2);
+
+  // 第一轮：本轮预算只办一项，先问 detour 第 3 版清屏，断联屏从未观察，标记保留待核。
+  const firstRequest = run('recovery-request', ...controlDb, '--session', session, ...at(33),
+    '--budget', '1');
+  assert.deepEqual(firstRequest.items.map(item => [item.topic, item.sequence]), [[topic, 3]]);
+  assert.equal(firstRequest.budget, 1);
+  const firstAnswer = run('recovery-answer', ...panelDb[offline], '--input', file('recovery-answer-1', firstRequest));
+  assert.equal(firstAnswer.items[0].status, 'unobserved');
+  const firstImport = run('recovery-import', ...controlDb, ...at(34),
+    '--input', file('recovery-response-1', firstAnswer));
+  assert.deepEqual(firstImport.unobservedItems, [{ topic, sequence: 3 }]);
+  assert.equal(firstImport.remaining, 2);
+
+  // 第二轮请求同时覆盖两项待核：屏端对清屏仍答未观察，对新主题交回留存的原始收据。
+  const secondRequest = run('recovery-request', ...controlDb, '--session', session, ...at(35),
+    '--budget', '2');
+  assert.deepEqual(secondRequest.items.map(item => [item.topic, item.sequence]),
+    [[topic, 3], [weatherTopic, 1]]);
+  const secondAnswer = run('recovery-answer', ...panelDb[offline], '--input', file('recovery-answer-2', secondRequest));
+  assert.deepEqual(secondAnswer.items.map(item => item.status), ['unobserved', 'observed']);
+  const secondImport = run('recovery-import', ...controlDb, ...at(36),
+    '--input', file('recovery-response-2', secondAnswer));
+  assert.equal(secondImport.accepted[0].state, 'applied');
+  assert.equal(secondImport.unobserved, 1);
+  assert.equal(secondImport.remaining, 1);
+
+  // 中心再次收到已核对的同一片段：收据幂等重放，结论保持一致。
+  const replayed = run('recovery-import', ...controlDb, ...at(37),
+    '--input', file('recovery-response-2b', secondAnswer));
+  assert.equal(replayed.accepted[0].replayed, true);
+
+  // 值守员对照既有原始收据抽查 detour 第 1 版的被越过结论。
+  const evidence = run('evidence-export', ...controlDb, '--topic', topic, '--sequence', '1', '--station', offline);
+  const checked = run('evidence-verify', '--directory', directory, '--input', file('recovery-evidence', evidence));
+  assert.equal(checked.state, 'superseded');
+
+  // 报告呈现三类状态、仍需安排的投递和待补凭证。
+  const report = run('recovery-report', ...controlDb, '--session', session, ...at(38));
+  const states = Object.fromEntries(report.items.map(item => [`${item.topic}:${item.sequence}`, item.state]));
+  assert.deepEqual(states, {
+    [`${topic}:1`]: 'superseded',
+    [`${topic}:2`]: 'applied',
+    [`${topic}:3`]: 'unconfirmed',
+    [`${weatherTopic}:1`]: 'applied'
+  });
+  assert.deepEqual(report.counts, { applied: 2, superseded: 1, unconfirmed: 1 });
+  const waiting = report.items.find(item => item.topic === topic && item.sequence === 3);
+  assert.equal(waiting.deliverable, true);
+  assert.equal(report.deliverable, 1);
+  assert.equal(report.complete, false);
+  assert.equal(report.rounds, 3);
+
+  // 另一台屏的独立会话互不干扰；其首包曾被篡改隔离，首版证据仍待补。
+  run('recovery-start', ...controlDb, ...at(39), '--input', file('recovery-live', {
+    session: 'live-recovery-drill', station: live, topic, budget: 4
+  }));
+  const liveRequest = run('recovery-request', ...controlDb, '--session', 'live-recovery-drill', ...at(39));
+  const liveAnswer = run('recovery-answer', ...panelDb[live], '--input', file('live-answer', liveRequest));
+  run('recovery-import', ...controlDb, ...at(39), '--input', file('live-response', liveAnswer));
+  const liveReport = run('recovery-report', ...controlDb, '--session', 'live-recovery-drill', ...at(39));
+  assert.equal(liveReport.complete, false);
+  assert.equal(liveReport.counts.unconfirmed, 1);
+  assert.equal(liveReport.deliverable, 1);
+  const listed = run('recovery-list', ...controlDb, '--station', offline);
+  assert.deepEqual(listed.sessions.map(item => item.session), [session]);
+
+  run('recovery-close', ...controlDb, '--session', session, ...at(40));
+  const closed = run('recovery-report', ...controlDb, '--session', session, ...at(40));
+  assert.equal(closed.status, 'closed');
 }
 
 try {

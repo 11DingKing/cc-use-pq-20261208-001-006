@@ -46,6 +46,30 @@ const schema = configTable + `
     received_at TEXT NOT NULL,
     document TEXT NOT NULL
   ) STRICT;
+
+  CREATE TABLE recovery_sessions (
+    session TEXT PRIMARY KEY,
+    station TEXT NOT NULL,
+    topic TEXT,
+    from_sequence INTEGER NOT NULL CHECK (from_sequence > 0),
+    to_sequence INTEGER NOT NULL CHECK (to_sequence >= from_sequence),
+    budget INTEGER NOT NULL CHECK (budget BETWEEN 1 AND 256),
+    status TEXT NOT NULL CHECK (status IN ('open', 'closed')),
+    created_at TEXT NOT NULL,
+    last_round_at TEXT,
+    rounds INTEGER NOT NULL CHECK (rounds >= 0),
+    fragments INTEGER NOT NULL CHECK (fragments >= 0)
+  ) STRICT;
+
+  CREATE TABLE recovery_items (
+    session TEXT NOT NULL REFERENCES recovery_sessions(session),
+    topic TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    delivery INTEGER NOT NULL REFERENCES deliveries(ordinal),
+    PRIMARY KEY (session, topic, sequence)
+  ) STRICT;
+
+  CREATE INDEX recovery_session_order ON recovery_items(session, topic, sequence);
 `;
 
 export function openControl(path) {
